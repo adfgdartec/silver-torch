@@ -24,6 +24,9 @@ class SilverPreprocessSpec:
     seed: int = 17
     cache_dir: str = ""
     options: Dict[str, Any] = field(default_factory=dict)
+    # "onehot" gives each category its own input. "index" gives them one number,
+    # which tells the model that category 3 is bigger than category 1.
+    encoding: str = "onehot"
 
     def __post_init__(self) -> None:
         if not self.name or not self.features or not self.label:
@@ -35,6 +38,8 @@ class SilverPreprocessSpec:
             raise ValueError("categorical columns must be listed in features: %s" % sorted(unknown))
         if self.architecture not in ("mlp", "cnn", "rnn", "transformer"):
             raise ValueError("architecture must be mlp, cnn, rnn, or transformer")
+        if self.encoding not in ("onehot", "index"):
+            raise ValueError("encoding must be onehot or index")
         if self.scaling not in ("none", "standard", "minmax"):
             raise ValueError("scaling must be none, standard, or minmax")
         if self.missing not in ("error", "zero", "mean", "median", "unknown"):

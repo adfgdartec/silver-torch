@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.6.0 - 2027-01-01
+
+- Categories now get one model input each. Before, they became 1, 2, 3, which
+  told the model that one category was bigger than another. Use
+  `encoding="index"` for the old behavior. Saved pipelines keep the encoding
+  they were trained with.
+- `NaN` counts as a missing value instead of stopping training.
+- The data loader takes whole batches, which makes a pass over the data faster.
+- Added `pipeline.input_width`. Use it to size a model.
+
 ## 1.5.1 - 2026-08-24
 
 - Corrected sdist pruning to exclude build artifacts and repository metadata.

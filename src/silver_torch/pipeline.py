@@ -12,7 +12,7 @@ import time
 from dataclasses import asdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
 from .spec import SilverPreprocessSpec
 
@@ -22,7 +22,7 @@ def parse_silver(source: str) -> SilverPreprocessSpec:
     values: Dict[str, Any] = {}
     supported = {"features", "categorical", "label", "architecture", "scaling", "missing",
                  "label_type", "dtype", "batch_size", "shuffle", "num_workers",
-                 "prefetch_factor", "drop_last", "sequence_length", "seed", "cache_dir"}
+                 "prefetch_factor", "drop_last", "sequence_length", "seed", "cache_dir", "encoding"}
     for raw in source.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -106,6 +106,17 @@ class SilverTorchPipeline:
         return self.spec.features
 
     @property
+    def input_width(self) -> int:
+        """Numbers the model receives per row, after categories are encoded."""
+        self._require_fit()
+        return sum(self._width(state) for state in self._states.values())
+
+    def _width(self, state: ColumnState) -> int:
+        if state.kind == "categorical" and self.spec.encoding == "onehot":
+            return max(1, len(state.categories))
+        return 1
+
+    @property
     def label_mapping(self) -> Dict[str, int]:
         return dict(self._label_mapping)
 
@@ -157,7 +168,7 @@ class SilverTorchPipeline:
 
     def plan(self, device: str = "cpu") -> CompiledPlan:
         self._require_fit()
-        feature_count = len(self.spec.features)
+        feature_count = self.input_width
         if self.spec.architecture == "mlp":
             shape = (feature_count,)
         elif self.spec.architecture == "cnn":
@@ -179,18 +190,17 @@ class SilverTorchPipeline:
         """Materialize a feature tensor and correctly typed target tensor."""
         self._require_fit()
         torch = _torch()
-        features: List[List[float]] = []
-        labels: List[Any] = []
-        for row in rows:
-            features.append([self._transform_value(row.get(column), column) for column in self.spec.features])
-            labels.append(self._transform_label(row.get(self.spec.label)))
-        x = torch.tensor(features, dtype=getattr(torch, self.spec.dtype)).contiguous()
+        rows = list(rows)
+        dtype = getattr(torch, self.spec.dtype)
+        columns = [self._transform_column(torch, rows, name, dtype) for name in self.spec.features]
+        x = torch.cat(columns, dim=1).contiguous()
+        labels = [self._transform_label(row.get(self.spec.label)) for row in rows]
         label_dtype = torch.long if self.spec.label_type == "classification" else getattr(torch, self.spec.dtype)
         y = torch.tensor(labels, dtype=label_dtype).contiguous()
         if self.spec.architecture == "cnn":
             x = x.unsqueeze(1)
         elif self.spec.architecture in ("rnn", "transformer"):
-            x = x.reshape(len(features), self.spec.sequence_length, -1)
+            x = x.reshape(len(rows), self.spec.sequence_length, -1)
         return x, y
 
     def tensors(self, rows: Iterable[Mapping[str, Any]]) -> Tuple[Any, Any]:
@@ -219,6 +229,8 @@ class SilverTorchPipeline:
         spec_values = payload["spec"]
         spec_values["features"] = tuple(spec_values["features"])
         spec_values["categorical"] = tuple(spec_values["categorical"])
+        # Pipelines saved before one-hot encoding existed used index codes.
+        spec_values.setdefault("encoding", "index")
         pipeline = cls(SilverPreprocessSpec(**spec_values))
         pipeline._states = {
             name: ColumnState(
@@ -236,13 +248,17 @@ class SilverTorchPipeline:
 
     def dataloader(self, rows: Iterable[Mapping[str, Any]], device: str = "cpu") -> Any:
         torch = _torch()
-        from torch.utils.data import DataLoader, TensorDataset
+        from torch.utils.data import BatchSampler, DataLoader, RandomSampler, SequentialSampler, TensorDataset
         x, y = self._cached_or_transform(rows)
         options = self.plan(device).loader_options
         generator = torch.Generator()
         generator.manual_seed(self.spec.seed)
-        options["generator"] = generator
-        return DataLoader(TensorDataset(x, y), **options)
+        data = TensorDataset(x, y)
+        order = RandomSampler(data, generator=generator) if options.pop("shuffle") \
+            else SequentialSampler(data)
+        # Take whole batches from the tensors instead of collating row by row.
+        batches = BatchSampler(order, options.pop("batch_size"), options.pop("drop_last"))
+        return DataLoader(data, sampler=batches, batch_size=None, **options)
 
     def benchmark(self, rows: Iterable[Mapping[str, Any]], steps: int = 50,
                   device: str = "cpu") -> Dict[str, float]:
@@ -286,17 +302,25 @@ class SilverTorchPipeline:
                 os.unlink(temp_name)
         return x, y
 
-    def _transform_value(self, value: Any, column: str) -> float:
+    def _transform_column(self, torch: Any, rows: Sequence[Mapping[str, Any]],
+                          column: str, dtype: Any) -> Any:
+        """Return one column as a (rows, width) tensor."""
         state = self._states[column]
         if state.kind == "categorical":
-            category = self._as_category(value)
-            return float(state.categories.index(category) + 1) if category in state.categories else 0.0
-        number = self._number(value, column)
-        if number is None:
-            if self.spec.missing == "error":
-                raise ValueError("missing value in feature %r" % column)
-            number = state.location
-        return (number - state.location) / state.scale
+            # Unknown categories are 0, which becomes an all-zero row in one-hot form.
+            positions = {category: index for index, category in enumerate(state.categories, 1)}
+            codes = [positions.get(self._as_category(row.get(column)), 0) for row in rows]
+            if self.spec.encoding == "index":
+                return torch.tensor(codes, dtype=dtype).unsqueeze(1)
+            width = self._width(state)
+            indices = torch.tensor(codes, dtype=torch.long)
+            return torch.nn.functional.one_hot(indices, width + 1)[:, 1:].to(dtype)
+        numbers = [self._number(row.get(column), column) for row in rows]
+        if self.spec.missing == "error" and None in numbers:
+            raise ValueError("missing value in feature %r" % column)
+        filled = [state.location if number is None else number for number in numbers]
+        values = torch.tensor(filled, dtype=torch.float64)
+        return ((values - state.location) / state.scale).to(dtype).unsqueeze(1)
 
     def _transform_label(self, value: Any) -> Any:
         if self.spec.label_type == "classification":
@@ -334,7 +358,9 @@ class SilverTorchPipeline:
             result = float(value)
         except (TypeError, ValueError) as error:
             raise ValueError("feature %r must be numeric" % column) from error
-        if not math.isfinite(result):
+        if math.isnan(result):
+            return None
+        if math.isinf(result):
             raise ValueError("feature %r must be finite" % column)
         return result
 

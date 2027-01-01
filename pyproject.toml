@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "silver-torch"
-version = "1.5.1"
-description = "Inspectable PyTorch training with layer, activation, gradient, and topology visuals."
+version = "1.6.0"
+description = "Turn rows into PyTorch tensors without leaks, then train and inspect a model."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
